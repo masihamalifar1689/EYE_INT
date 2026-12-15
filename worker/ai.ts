@@ -409,6 +409,41 @@ function extractJson(text: string): any {
   return JSON.parse(t);
 }
 
+// Ask the model for strict JSON. If the first reply is not parseable JSON,
+// retry once with a repair instruction before giving up.
+async function askJson(
+  cfg: ResolvedCfg,
+  system: string,
+  user: string,
+  opts: { maxTokens: number; temperature: number },
+): Promise<any> {
+  const strict = `${system}\n\nمهم: خروجی تو باید فقط یک شیء JSON معتبر باشد. اولین نویسه «{» و آخرین نویسه «}» باشد. هیچ متن، توضیح یا بلوک کد اضافه ننویس.`;
+  const budget = { ...opts, maxTokens: Math.max(opts.maxTokens, 6000), timeoutMs: 240000 };
+  const first = await aiChat(cfg, [
+    { role: "system", content: strict },
+    { role: "user", content: user },
+  ], budget);
+  try {
+    return extractJson(first);
+  } catch {
+    const repair = await aiChat(cfg, [
+      {
+        role: "system",
+        content:
+          "تو یک تبدیل‌کنندهٔ متن به JSON هستی. متنی که کاربر می‌دهد را به یک شیء JSON معتبر تبدیل کن و فقط همان JSON را برگردان. " +
+          "هیچ توضیح، مقدمه یا بلوک کد اضافه نکن. اگر متن اصلی JSON ناقص دارد، آن را کامل و درست کن. " +
+          "ساختار مورد انتظار: " + system.slice(0, 2500),
+      },
+      { role: "user", content: `متن برای تبدیل:\n${clampText(first, 6000)}` },
+    ], { ...budget, temperature: 0.1 });
+    try {
+      return extractJson(repair);
+    } catch {
+      throw new Error("پاسخ هوش مصنوعی قالب JSON معتبر نداشت. دوباره تلاش کنید.");
+    }
+  }
+}
+
 function buildAssistantPlan(body: any):
   | { kind: "empty" }
   | { kind: "translate"; messages: ChatMsg[]; maxTokens: number }
@@ -781,9 +816,147 @@ export async function handleAiRoute(path: string, request: Request, env: any, ur
     }
   }
 
-  // Graph extras: return a soft fallback so the UI does not break when the key is absent.
-  if ((path === "/ai/graph-divergence" || path === "/ai/graph-brief") && method === "POST") {
-    return json({ fallback: true, error: "not available" }, 200);
+  // AI Narrative Divergence Inspector: compares framings across outlets.
+  if (path === "/ai/graph-divergence" && method === "POST") {
+    try {
+      const { clusterTitle = "", items = [] }: any = await request.json();
+      const list = (Array.isArray(items) ? items : []).slice(0, 20);
+      if (!list.length) return json({ error: "items required" }, 400);
+      const formatted = list
+        .map(
+          (it: any, idx: number) =>
+            `${idx + 1}. [${String(it.source || "").slice(0, 40)} | ${String(it.category || "عمومی").slice(0, 40)}] تیتر: ${String(it.title || "").slice(0, 220)}${it.preview ? ` — خلاصه: ${String(it.preview).slice(0, 180)}` : ""}`,
+        )
+        .join("\n");
+      const sys =
+        "تو تحلیلگر ارشد رسانه و زبان‌شناس سیاسی هستی. یک خوشهٔ خبری که توسط چند رسانه (داخلی و/یا بین‌المللی) پوشش داده شده به تو داده می‌شود. " +
+        "وظیفهٔ تو کالبدشکافی دقیق اختلاف روایت در ۳ بخش است. فقط و فقط یک شیء JSON معتبر برگردان با ساختار دقیق زیر:\n" +
+        "{\n" +
+        '  "summary": "جمع‌بندی دو جمله‌ای از چگونگی بازتاب این رویداد",\n' +
+        '  "agreedFacts": ["فکت مورد توافق ۱", "فکت مورد توافق ۲", "فکت مورد توافق ۳"],\n' +
+        '  "framingDifferences": [\n' +
+        '    {"side": "نام قطب یا گروه رسانه‌ای (مثلاً رسانه‌های داخلی / رسانه‌های بین‌المللی)", "sources": ["نام منبع ۱", "نام منبع ۲"], "framing": "چگونگی برجسته‌سازی و زاویه دید", "tone": "لحن غالب"}\n' +
+        "  ],\n" +
+        '  "loadedVocabulary": [\n' +
+        '    {"term": "واژه یا ترکیب کلیدی باردار", "usedBy": "نام رسانه یا قطب استفاده‌کننده", "connotation": "بار معنایی و هدف اقناعی آن"}\n' +
+        "  ]\n" +
+        "}\n" +
+        "تمامی توضیحات را به فارسی روان، دقیق و بی‌طرفانه بنویس.";
+      const user = `عنوان خوشه: ${String(clusterTitle).slice(0, 250)}\n\nگزارش‌های رسانه‌ها:\n${clampText(formatted, 5500)}`;
+      const cfg = await getAiConfig(env, uid);
+      const parsed = await askJson(cfg, sys, user, { maxTokens: 2200, temperature: 0.3 });
+      return json({
+        divergence: {
+          summary: String(parsed.summary || "").trim(),
+          agreedFacts: Array.isArray(parsed.agreedFacts)
+            ? parsed.agreedFacts.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 6)
+            : [],
+          framingDifferences: Array.isArray(parsed.framingDifferences)
+            ? parsed.framingDifferences.slice(0, 4).map((f: any) => ({
+                side: String(f?.side || "قطب رسانه‌ای").trim(),
+                sources: Array.isArray(f?.sources) ? f.sources.map((s: any) => String(s)).slice(0, 6) : [],
+                framing: String(f?.framing || "").trim(),
+                tone: String(f?.tone || "").trim(),
+              }))
+            : [],
+          loadedVocabulary: Array.isArray(parsed.loadedVocabulary)
+            ? parsed.loadedVocabulary.slice(0, 8).map((v: any) => ({
+                term: String(v?.term || "").trim(),
+                usedBy: String(v?.usedBy || "").trim(),
+                connotation: String(v?.connotation || "").trim(),
+              }))
+            : [],
+        },
+      });
+    } catch (e) {
+      return json({ fallback: true, error: String((e as any)?.message || e) }, 200);
+    }
+  }
+
+  // One-click graph situation brief: executive summary of the media graph.
+  if (path === "/ai/graph-brief" && method === "POST") {
+    try {
+      const body: any = await request.json().catch(() => ({}));
+      const {
+        stats = {},
+        topClusters = [],
+        topBridges = [],
+        topLeaders = [],
+        syndicationCount = 0,
+        blindspotSummary = "",
+        emergingSignals = [],
+      } = body || {};
+      const clustersText = (Array.isArray(topClusters) ? topClusters : [])
+        .slice(0, 6)
+        .map(
+          (cl: any, i: number) =>
+            `${i + 1}. «${String(cl.title || "").slice(0, 180)}» (منشأ: ${cl.origin || "—"} | تعداد منابع: ${cl.size || 0} | سرعت: ${cl.velocity || "—"})`,
+        )
+        .join("\n");
+      const bridgesText = (Array.isArray(topBridges) ? topBridges : [])
+        .slice(0, 5)
+        .map((b: any) => `${b.name} (امتیاز پل ارتباطی: ${b.score})`)
+        .join("، ");
+      const leadersText = (Array.isArray(topLeaders) ? topLeaders : [])
+        .slice(0, 5)
+        .map((l: any) => `${l.name} (${l.leadLag})`)
+        .join("، ");
+      const signalsText = (Array.isArray(emergingSignals) ? emergingSignals : [])
+        .slice(0, 6)
+        .join(" | ");
+      const sys =
+        "تو تحلیلگر ارشد اتاق وضعیت رسانه هستی. بر اساس توپولوژی فعلی گراف رسانه، یک گزارش مدیریتی یک‌صفحه‌ای و ساختاریافته به فارسی تولید کن. " +
+        "فقط یک شیء JSON معتبر برگردان با ساختار دقیق زیر:\n" +
+        "{\n" +
+        '  "headline": "تیتر مدیریتی گزارش وضعیت گراف",\n' +
+        '  "executiveSummary": "یک پاراگراف تحلیلی از آرایش کلی فضای رسانه‌ای در ساعت اخیر",\n' +
+        '  "dominantClusters": [\n' +
+        '    {"title": "عنوان خوشه", "origin": "منبع اولیه", "reach": 0, "analysis": "تحلیل چرایی اهمیت و جهت‌گیری این خوشه"}\n' +
+        "  ],\n" +
+        '  "keyInfluencersAndBridges": [\n' +
+        '    {"name": "نام رسانه", "role": "نقش در شبکه (پیشتاز / پل ارتباطی / جریان‌ساز)", "insight": "توضیح نقش این رسانه در انتقال یا شکل‌دهی خبر"}\n' +
+        "  ],\n" +
+        '  "emergingWeakSignals": ["سیگنال نوظهور ۱", "سیگنال نوظهور ۲", "سیگنال نوظهور ۳"],\n' +
+        '  "blindspotAlert": "تحلیل شکاف پوششی و نقاط کور بین رسانه‌های داخلی و بین‌المللی"\n' +
+        "}";
+      const user =
+        `آمار شبکه: ${stats.articles || 0} مقاله، ${stats.clusters || 0} خوشه، ${stats.sources || 0} رسانه فعال، ${syndicationCount} شبکه بازنشر هم‌زمان.\n` +
+        `خوشه‌های غالب:\n${clustersText || "—"}\n\n` +
+        `پل‌های ارتباطی (Betweenness): ${bridgesText || "—"}\n` +
+        `رسانه‌های پیشتاز زمانی (Lead-Lag): ${leadersText || "—"}\n` +
+        `وضعیت نقاط کور: ${blindspotSummary || "—"}\n` +
+        `سیگنال‌های نوظهور: ${signalsText || "—"}`;
+      const cfg = await getAiConfig(env, uid);
+      const parsed = await askJson(cfg, sys, user, { maxTokens: 2200, temperature: 0.35 });
+      return json({
+        brief: {
+          headline: String(parsed.headline || "گزارش تحلیلی وضعیت گراف رسانه").trim(),
+          executiveSummary: String(parsed.executiveSummary || "").trim(),
+          dominantClusters: Array.isArray(parsed.dominantClusters)
+            ? parsed.dominantClusters.slice(0, 3).map((d: any) => ({
+                title: String(d?.title || "").trim(),
+                origin: String(d?.origin || "").trim(),
+                reach: Number(d?.reach || 0),
+                analysis: String(d?.analysis || "").trim(),
+              }))
+            : [],
+          keyInfluencersAndBridges: Array.isArray(parsed.keyInfluencersAndBridges)
+            ? parsed.keyInfluencersAndBridges.slice(0, 5).map((k: any) => ({
+                name: String(k?.name || "").trim(),
+                role: String(k?.role || "").trim(),
+                insight: String(k?.insight || "").trim(),
+              }))
+            : [],
+          emergingWeakSignals: Array.isArray(parsed.emergingWeakSignals)
+            ? parsed.emergingWeakSignals.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 5)
+            : [],
+          blindspotAlert: String(parsed.blindspotAlert || "").trim(),
+          generatedAt: Date.now(),
+        },
+      });
+    } catch (e) {
+      return json({ fallback: true, error: String((e as any)?.message || e) }, 200);
+    }
   }
 
   return null;

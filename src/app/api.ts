@@ -76,7 +76,9 @@ export const api = {
   },
   /** Fetch the full readable text of an article from its source URL (server-side extraction + cache). */
   extractArticle: (url: string) =>
-    req(`/article/extract?url=${encodeURIComponent(url)}`).then(r => r as { title: string; content: string; image?: string }),
+    req(`/article/extract?url=${encodeURIComponent(url)}`).then(
+      r => r as { title: string; content: string; image?: string; byline?: string; chars?: number; method?: string; cached?: boolean },
+    ),
   markRead: (id: string) => req("/state/read", { method: "POST", body: JSON.stringify({ id }) }),
   setStar: (id: string, starred: boolean) =>
     req("/state/star", { method: "POST", body: JSON.stringify({ id, starred }) }),

@@ -6,6 +6,7 @@ import { SEED_FEEDS } from "../src/app/feedsData";
 import { INTL_FEEDS } from "../src/app/internationalFeeds";
 import { EXPANDED_FEEDS } from "../src/app/expandedFeeds";
 import { handleAiRoute } from "./ai";
+import { extractArticle } from "./reader";
 import {
   parseFeedXml,
   stripHtml,
@@ -374,26 +375,13 @@ async function handleApi(request: Request, env: any, ctx: any): Promise<Response
     const target = url.searchParams.get("url") || "";
     if (!/^https?:\/\//i.test(target)) return json({ error: "valid url required" }, 400);
     try {
-      const res = await fetch(target, { headers: { "User-Agent": UA }, redirect: "follow" });
-      const html = await res.text();
-      const titleMatch =
-        html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)/i) ||
-        html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-      const imageMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/i);
-      const body = html
-        .replace(/<script[\s\S]*?<\/script>/gi, " ")
-        .replace(/<style[\s\S]*?<\/style>/gi, " ")
-        .replace(/<(nav|header|footer|aside)[\s\S]*?<\/\1>/gi, " ");
-      const paras = Array.from(body.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi))
-        .map((m) => stripHtml(m[1]))
-        .filter((t) => t.length > 40);
-      return json({
-        title: stripHtml(titleMatch?.[1] || ""),
-        content: paras.join("\n\n").slice(0, 8000),
-        image: imageMatch?.[1] || undefined,
-      });
+      const article = await extractArticle(target, env);
+      if (!article) {
+        return json({ error: "متن کامل این خبر در دسترس نبود.", content: "", chars: 0 }, 404);
+      }
+      return json(article);
     } catch (e) {
-      return json({ error: `استخراج متن کامل شکست خورد: ${String(e)}` }, 500);
+      return json({ error: `استخراج متن کامل شکست خورد: ${String(e)}`, content: "" }, 500);
     }
   }
 
