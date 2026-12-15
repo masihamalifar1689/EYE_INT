@@ -1,6 +1,6 @@
 import {
   Link2, Printer, X, ExternalLink, Highlighter, Plus, Quote, Clock,
-  Languages, Loader2, Maximize2, Check, BookOpen,
+  Languages, Loader2, Maximize2, Check, BookOpen, Sparkles, ArrowUp,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useSpring } from "motion/react";
@@ -20,6 +20,46 @@ import {
 } from "../translationCache";
 import { SPRING_EDITORIAL, SPRING_SNAPPY } from "../motionPrimitives";
 import { TactileToggleIcon } from "./MotionEffects";
+
+type ArticleBlock =
+  | { kind: "paragraph"; text: string }
+  | { kind: "heading"; text: string }
+  | { kind: "list"; items: string[] };
+
+const JUNK_LINE = /^(ادامه مطلب|بیشتر بخوانید|بیشتر بخوان|مطالب مرتبط|مطلب مرتبط|کد خبر[:：]?.*|منبع[:：]?.*)$/i;
+
+// Normalize raw feed text into readable blocks: drop boilerplate, dedupe,
+// detect short sub-headings and bullet lists.
+function buildArticleBlocks(rawParagraphs: string[]): ArticleBlock[] {
+  const seen = new Set<string>();
+  const blocks: ArticleBlock[] = [];
+  for (const raw of rawParagraphs) {
+    const clean = String(raw || "").replace(/[ \t\u200c]+/g, " ").trim();
+    if (!clean) continue;
+    if (clean.length < 34 && JUNK_LINE.test(clean)) continue;
+    const key = clean.replace(/\s+/g, " ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const lines = clean.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) continue;
+    const bulletLines = lines.filter((l) => /^[-*•▪–—]\s+/.test(l));
+    if (bulletLines.length >= 2 && bulletLines.length >= lines.length - 1) {
+      blocks.push({ kind: "list", items: lines.map((l) => l.replace(/^[-*•▪–—]\s+/, "")) });
+      continue;
+    }
+    const text = lines.join(" ");
+    const bold = /^\*\*(.+)\*\*$/.exec(text);
+    if (bold) {
+      blocks.push({ kind: "heading", text: bold[1].trim() });
+    } else if (text.length <= 76 && /[:：]$/.test(text) && !/[.!؟?]$/.test(text.slice(0, -1))) {
+      blocks.push({ kind: "heading", text: text.replace(/[:：]$/, "").trim() });
+    } else {
+      blocks.push({ kind: "paragraph", text });
+    }
+  }
+  return blocks;
+}
 
 type Props = {
   article: Article | null;
@@ -53,6 +93,8 @@ export function ArticleView({
   const [picker, setPicker] = useState<{ quote: string } | null>(null);
   const [quoteTick, setQuoteTick] = useState(0);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [showTopBtn, setShowTopBtn] = useState(false);
 
   const progressSpring = useSpring(0, { stiffness: 280, damping: 32, mass: 0.6 });
 
@@ -72,6 +114,8 @@ export function ArticleView({
     setShowOriginal(false);
     setTransFromCache(false);
     setCopiedLink(false);
+    setShowTopBtn(false);
+    setProgressPct(0);
   }, [article?.id]);
 
   const [fullContent, setFullContent] = useState<string | null>(null);
@@ -162,6 +206,8 @@ export function ArticleView({
       const max = el.scrollHeight - el.clientHeight;
       const ratio = max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 0;
       progressSpring.set(ratio);
+      setProgressPct(Math.round(ratio * 100));
+      setShowTopBtn(el.scrollTop > 480);
     };
     progressSpring.jump(0);
     onScroll();
@@ -273,8 +319,17 @@ export function ArticleView({
   }
 
   const paragraphs = (trans && !showOriginal ? trans.content : baseContent)
-    .split("\n\n")
+    .split(/\n\s*\n/)
     .filter((p) => p.trim().length > 0);
+  const blocks = buildArticleBlocks(paragraphs);
+  const plainText = blocks.map((b) => (b.kind === "list" ? b.items.join(" ") : b.text)).join(" ");
+  const wordCount = plainText.trim() ? plainText.trim().split(/\s+/).length : 0;
+  const readingMinutes = Math.max(1, Math.round(wordCount / 220));
+
+  const askAssistant = (mode: "chat" | "analysis", prompt: string) => {
+    if (!article) return;
+    window.dispatchEvent(new CustomEvent("kian:assistant", { detail: { mode, prompt } }));
+  };
 
   return (
     <aside
@@ -321,6 +376,20 @@ export function ArticleView({
             <span>حالت تمرکز</span>
           </motion.button>
         )}
+
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.94 }}
+          onClick={() => askAssistant("analysis", "این خبر را تحلیل کن: تصویر کلی، نکات کلیدی، پیشینه و نقاط مبهم.")}
+          data-testid="article-open-assistant"
+          title="تحلیل و پرسش این خبر با دستیار هوشمند"
+          aria-label="تحلیل و پرسش این خبر با دستیار هوشمند"
+          className="px-2.5 py-1.5 rounded-[var(--radius-md)] bg-[var(--accent)] hover:brightness-95 text-[var(--accent-foreground)] border border-[var(--brand-500)]/25 text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline">دستیار هوشمند</span>
+          <span className="xl:hidden">دستیار</span>
+        </motion.button>
 
         <motion.button
           type="button"
@@ -385,6 +454,11 @@ export function ArticleView({
         >
           <X className="w-4 h-4" />
         </motion.button>
+        {progressPct > 0 && (
+          <span className="hidden md:inline-block w-9 text-center text-[10.5px] font-medium tabular-nums text-[var(--foreground-subtle)]" aria-label="پیشرفت مطالعه">
+            {progressPct.toLocaleString("fa-IR")}٪
+          </span>
+        )}
       </div>
 
       {/* Scrollable Monograph Body */}
@@ -503,6 +577,12 @@ export function ArticleView({
                   <span>{article.readTime} مطالعه</span>
                 </>
               )}
+              {wordCount > 30 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{wordCount.toLocaleString("fa-IR")} واژه</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <SentimentBadge article={article} size="sm" />
               {article.link && (
@@ -566,13 +646,39 @@ export function ArticleView({
             {/* Editorial Long-Form Prose */}
             <div
               ref={contentRef}
-              className="max-w-[65ch] text-[15.5px] leading-[1.95] text-[var(--foreground)] space-y-5"
+              className="article-prose max-w-[65ch] text-[15.5px] leading-[1.95] text-[var(--foreground)] space-y-5"
             >
-              {paragraphs.map((p, i) => (
-                <p key={i} dir="auto" className="text-[var(--foreground)]/92">
-                  {p}
-                </p>
-              ))}
+              {blocks.map((b, i) => {
+                if (b.kind === "heading") {
+                  return (
+                    <h3 key={i} dir="auto" className="article-subhead">
+                      {b.text}
+                    </h3>
+                  );
+                }
+                if (b.kind === "list") {
+                  return (
+                    <ul key={i} dir="auto" className="article-list">
+                      {b.items.map((it, j) => (
+                        <li key={j} className="text-[var(--foreground)]/92">{it}</li>
+                      ))}
+                    </ul>
+                  );
+                }
+                return (
+                  <p
+                    key={i}
+                    dir="auto"
+                    className={
+                      i === 0
+                        ? "article-lead text-[16.5px] leading-[2.05] text-[var(--foreground)]"
+                        : "text-[var(--foreground)]/92"
+                    }
+                  >
+                    {b.text}
+                  </p>
+                );
+              })}
 
               {loadingFull && (
                 <div className="flex items-center gap-2 text-xs text-[var(--foreground-subtle)] pt-2">
@@ -604,6 +710,40 @@ export function ArticleView({
                   بارگذاری متن کامل خبر از منبع اصلی
                 </button>
               )}
+            </div>
+
+            {/* Assistant call-to-action */}
+            <div className="mt-8 rounded-[var(--radius-lg)] border border-[var(--brand-500)]/25 bg-[var(--accent)]/45 p-4">
+              <div className="flex items-center gap-2 text-xs font-bold text-[var(--accent-foreground)] mb-1">
+                <Sparkles className="w-3.5 h-3.5" />
+                تحلیل و پرسش با دستیار هوشمند
+              </div>
+              <p className="text-[11.5px] leading-6 text-[var(--foreground-muted)] mb-3">
+                دستیار این خبر را می‌خواند و نکات کلیدی، پیشینه و نقاط مبهم را برایتان تحلیل می‌کند.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => askAssistant("analysis", "این خبر را تحلیل کن: تصویر کلی، نکات کلیدی، پیشینه و نقاط مبهم.")}
+                  className="px-3 py-1.5 rounded-full bg-[var(--brand-600)] text-white text-[11.5px] font-semibold hover:bg-[var(--brand-500)] transition-colors cursor-pointer"
+                >
+                  تحلیل این خبر
+                </button>
+                <button
+                  type="button"
+                  onClick={() => askAssistant("chat", "این خبر را به زبان ساده توضیح بده و مهم‌ترین نکته‌هایش را بگو.")}
+                  className="px-3 py-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] text-[11.5px] font-medium hover:bg-[var(--background-subtle)] transition-colors cursor-pointer"
+                >
+                  توضیح ساده
+                </button>
+                <button
+                  type="button"
+                  onClick={() => askAssistant("chat", "چه پرسش‌های مهمی دربارهٔ این خبر باقی می‌ماند؟")}
+                  className="px-3 py-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] text-[11.5px] font-medium hover:bg-[var(--background-subtle)] transition-colors cursor-pointer"
+                >
+                  پرسش‌های کلیدی
+                </button>
+              </div>
             </div>
 
             {/* Saved Quotes */}
@@ -671,6 +811,25 @@ export function ArticleView({
           </motion.article>
         </AnimatePresence>
       </div>
+
+      <AnimatePresence>
+        {showTopBtn && (
+          <motion.button
+            key="article-top"
+            type="button"
+            initial={{ opacity: 0, y: 10, scale: 0.9 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 10, scale: 0.9 }}
+            transition={SPRING_SNAPPY}
+            onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
+            aria-label="بازگشت به بالای مقاله"
+            title="بازگشت به بالا"
+            className="absolute bottom-5 left-5 z-20 grid place-items-center size-10 rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] shadow-[var(--shadow-lg)] hover:bg-[var(--background-subtle)] transition-colors cursor-pointer"
+          >
+            <ArrowUp className="w-4 h-4" />
+          </motion.button>
+        )}
+      </AnimatePresence>
     </aside>
   );
 }

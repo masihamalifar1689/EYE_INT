@@ -100,10 +100,32 @@ function localApiMiddleware() {
       const webRes = await honoApp.fetch(webReq)
       res.statusCode = webRes.status
       webRes.headers.forEach((value, key) => {
+        const lower = key.toLowerCase()
+        // Fetch already decoded the body, so drop framing headers and stream it through.
+        if (lower === "content-encoding" || lower === "content-length" || lower === "transfer-encoding") return
         res.setHeader(key, value)
       })
-      const arrayBuf = await webRes.arrayBuffer()
-      res.end(Buffer.from(arrayBuf))
+      if (/text\/event-stream/i.test(webRes.headers.get("content-type") || "")) {
+        res.setHeader("Cache-Control", "no-cache, no-transform")
+        res.setHeader("X-Accel-Buffering", "no")
+      }
+      if (!webRes.body) {
+        res.end()
+        return
+      }
+      res.flushHeaders?.()
+      const reader = webRes.body.getReader()
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value && value.length) {
+            res.write(Buffer.from(value))
+          }
+        }
+      } finally {
+        res.end()
+      }
     } catch (err) {
       console.error('Local API middleware error:', err)
       if (!res.headersSent) {

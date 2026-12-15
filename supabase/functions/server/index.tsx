@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
+import { streamSSE } from "hono/streaming";
 import { XMLParser } from "fast-xml-parser";
 import { parse as parseHtml } from "node-html-parser";
 import { createClient } from "@supabase/supabase-js";
@@ -22,6 +23,7 @@ import {
 } from "./feedParser";
 import {
   aiChat,
+  aiChatStream,
   type ChatMsg,
   getDefaultAiSettings,
   getPublicAiStatus,
@@ -592,6 +594,154 @@ async function mapPool<T, R>(items: T[], limit: number, fn: (item: T, i: number)
   await Promise.all(workers);
   return results;
 }
+
+// Floating AI assistant: general news chat, data analysis, and model translation.
+type AssistantPlan =
+  | { kind: "translate"; messages: ChatMsg[]; maxTokens: number }
+  | { kind: "empty" }
+  | { kind: "chat"; messages: ChatMsg[]; maxTokens: number };
+
+function buildAssistantPlan(body: any): AssistantPlan {
+  const mode = String(body?.mode || "chat");
+
+  if (mode === "translate") {
+    const text = clampText(String(body?.text || ""), 12000);
+    if (!text.trim()) return { kind: "empty" };
+    const target = body?.to === "en" ? "English" : "Persian (Farsi)";
+    return {
+      kind: "translate",
+      maxTokens: 3500,
+      messages: [
+        {
+          role: "system",
+          content:
+            `You are a professional news translator. Translate the user text into ${target} accurately and naturally. ` +
+            "Keep paragraph breaks, names, numbers and quotes. Output only the translation, with no notes or extra text.",
+        },
+        { role: "user", content: text },
+      ],
+    };
+  }
+
+  const rawMessages = Array.isArray(body?.messages) ? body.messages : [];
+  const history: ChatMsg[] = rawMessages
+    .slice(-12)
+    .filter((m: any) => m && typeof m.content === "string" && m.content.trim())
+    .map((m: any) => ({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: clampText(String(m.content), 6000),
+    }));
+  if (!history.length) return { kind: "empty" };
+
+  const ctx = body?.context || {};
+  const articles = Array.isArray(ctx.articles) ? ctx.articles.slice(0, 40) : [];
+  const headlines = articles
+    .map((a: any, i: number) => {
+      const src = String(a.source || "—").slice(0, 40);
+      const title = String(a.title || "").slice(0, 180);
+      const summary = a.summary ? ` — ${String(a.summary).slice(0, 160)}` : "";
+      return `${i + 1}. [${src}] ${title}${summary}`;
+    })
+    .join("\n");
+
+  let selectedBlock = "";
+  const sel = ctx.selectedArticle;
+  if (sel && (sel.title || sel.content)) {
+    selectedBlock =
+      `\n\nمقالهٔ انتخاب‌شده در برنامه:\nعنوان: ${String(sel.title || "").slice(0, 220)}\n` +
+      `منبع: ${String(sel.source || "—").slice(0, 60)}\n` +
+      `متن: ${clampText(String(sel.content || sel.preview || ""), 4000)}`;
+  }
+
+  const modeHint =
+    mode === "analysis"
+      ? "حالت فعلی: تحلیل داده‌های خبری. یک تحلیل ساختاریافته بده: تصویر کلی، نکات کلیدی، روندها/الگوها، ریسک‌ها یا فرصت‌ها، و جمع‌بندی. از فهرست تیترها و مقالهٔ انتخاب‌شده استفاده کن و در صورت نیاز صریح بگو داده کافی نیست."
+      : "حالت فعلی: گفتگوی آزاد. پاسخ‌ها دقیق، کاربردی و مرتب باشند. اگر پرسش دربارهٔ خبر یا داده‌های موجود است بر همان تکیه کن.";
+
+  const sys =
+    "تو «دستیار هوشمند کیان (Flow)» هستی؛ یک دستیار حرفه‌ای خبر، تحلیل داده و رصد رسانه برای خوانندهٔ فارسی‌زبان. " +
+    "تخصص تو: تحلیل داده‌های خبری، خلاصه‌سازی، مقایسهٔ روایت منابع، ترجمه، توضیح یکپارچهٔ رویدادها و پشتیبانی تصمیم. " +
+    "پاسخ‌ها را با قالب‌بندی مارک‌داون سبک (تیتر کوتاه، فهرست، متن پررنگ) و خوانا بنویس. " +
+    "به زبان پیام کاربر پاسخ بده (پیش‌فرض فارسی روان). از حدس‌های بی‌پایه بپرهیز؛ اگر داده کافی نیست بگو. " +
+    modeHint +
+    (headlines ? `\n\nتیترهای خبری موجود در برنامه:\n${clampText(headlines, 5000)}` : "") +
+    selectedBlock;
+
+  return {
+    kind: "chat",
+    maxTokens: 2200,
+    messages: [{ role: "system", content: sys }, ...history],
+  };
+}
+
+app.post(`${BASE}/ai/assistant`, async (c) => {
+  try {
+    const body = await c.req.json();
+    const uid = studioUser(c);
+    const plan = buildAssistantPlan(body);
+    if (plan.kind === "empty") {
+      return String(body?.mode || "chat") === "translate"
+        ? c.json({ text: "" })
+        : c.json({ error: "messages required" }, 400);
+    }
+    const out = await aiChat(plan.messages, {
+      maxTokens: plan.maxTokens,
+      temperature: plan.kind === "translate" ? 0.2 : 0.4,
+      userId: uid,
+    });
+    return c.json(plan.kind === "translate" ? { text: out } : { answer: out });
+  } catch (e) {
+    console.log("ai/assistant error:", String(e));
+    return c.json({ error: String(e) }, 500);
+  }
+});
+
+// Streamed variant: sends incremental text chunks as Server-Sent Events.
+app.post(`${BASE}/ai/assistant/stream`, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const uid = studioUser(c);
+  const plan = buildAssistantPlan(body);
+
+  if (plan.kind === "empty") {
+    return String(body?.mode || "chat") === "translate"
+      ? c.json({ text: "" })
+      : c.json({ error: "messages required" }, 400);
+  }
+
+  return streamSSE(c, async (stream) => {
+    const abort = new AbortController();
+    stream.onAbort(() => abort.abort());
+    let full = "";
+    try {
+      const out = await aiChatStream(
+        plan.messages,
+        {
+          maxTokens: plan.maxTokens,
+          temperature: plan.kind === "translate" ? 0.2 : 0.4,
+          userId: uid,
+          timeoutMs: 180000,
+          signal: abort.signal,
+        },
+        (delta) => {
+          full += delta;
+          stream.writeSSE({ event: "delta", data: JSON.stringify({ text: delta }) }).catch(() => {});
+        },
+      );
+      full = out || full;
+      await stream.writeSSE({
+        event: "done",
+        data: JSON.stringify(plan.kind === "translate" ? { text: full } : { answer: full }),
+      });
+    } catch (e) {
+      console.log("ai/assistant/stream error:", String(e));
+      if (!abort.signal.aborted) {
+        await stream
+          .writeSSE({ event: "error", data: JSON.stringify({ error: String((e as any)?.message || e) }) })
+          .catch(() => {});
+      }
+    }
+  });
+});
 
 app.post(`${BASE}/ai/translate`, async (c) => {
   try {

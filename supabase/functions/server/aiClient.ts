@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import * as kv from "./kv_store.tsx";
 
-export const DEFAULT_AI_BASE = "https://api.artbloom.tech/v1";
-export const DEFAULT_AI_MODEL = "gpt-6.1-sol";
+export const DEFAULT_AI_BASE = "https://jarvisai.to/v1";
+export const DEFAULT_AI_MODEL = "gpt-6-astra";
 
 export type ChatMsg = { role: "system" | "user" | "assistant"; content: string };
 
@@ -246,6 +246,327 @@ export function buildChatPayload(
   return body;
 }
 
+
+// Parse an OpenAI Responses API SSE body (event: response.output_text.delta ...)
+export function extractResponsesOutput(rawText: string): string {
+  const raw = String(rawText || "").trim();
+  if (!raw) throw new Error("AI upstream returned empty body");
+
+  let deltaText = "";
+  let completedText = "";
+  let failure = "";
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    let evt: any;
+    try { evt = JSON.parse(payload); } catch { continue; }
+    if (evt?.type === "response.output_text.delta" && typeof evt.delta === "string") {
+      deltaText += evt.delta;
+    } else if (evt?.type === "response.output_text.done" && typeof evt.text === "string" && !deltaText) {
+      deltaText = evt.text;
+    } else if (evt?.type === "response.completed" || evt?.type === "response.done") {
+      const output = evt?.response?.output;
+      if (Array.isArray(output)) {
+        for (const item of output) {
+          for (const part of item?.content || []) {
+            if (typeof part?.text === "string") completedText += part.text;
+          }
+        }
+      }
+    } else if (evt?.type === "response.failed" || evt?.type === "error") {
+      failure = evt?.response?.error?.message || evt?.error?.message || evt?.message || JSON.stringify(evt).slice(0, 300);
+    }
+  }
+
+  if (deltaText.trim()) return deltaText.trim();
+  if (completedText.trim()) return completedText.trim();
+  if (failure) throw new Error(`AI upstream failed: ${failure.slice(0, 400)}`);
+
+  // Non-streamed JSON fallback
+  try {
+    const data = JSON.parse(raw);
+    if (typeof data?.output_text === "string" && data.output_text.trim()) return data.output_text.trim();
+    if (Array.isArray(data?.output)) {
+      const joined = data.output
+        .flatMap((item: any) => item?.content || [])
+        .map((part: any) => (typeof part?.text === "string" ? part.text : ""))
+        .join("")
+        .trim();
+      if (joined) return joined;
+    }
+  } catch { /* not JSON */ }
+  throw new Error(`AI upstream returned empty content: ${raw.slice(0, 200)}`);
+}
+
+async function aiChatViaResponses(
+  cfg: ResolvedAiConfig,
+  targetModel: string,
+  messages: ChatMsg[],
+  opts: { maxTokens?: number; timeoutMs?: number } = {},
+): Promise<string> {
+  const instructions = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+  const input = messages
+    .filter((m) => m.role !== "system")
+    .map((m) => ({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: [
+        m.role === "assistant"
+          ? { type: "output_text", text: m.content }
+          : { type: "input_text", text: m.content },
+      ],
+    }));
+
+  const timeoutMs = opts.timeoutMs ?? 120000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${cfg.base}/responses`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${cfg.key}`,
+      },
+      body: JSON.stringify({
+        model: targetModel,
+        ...(instructions ? { instructions } : {}),
+        input,
+        stream: true,
+        max_output_tokens: opts.maxTokens ?? 1024,
+      }),
+      signal: ctrl.signal,
+    });
+    const raw = await res.text();
+    if (!res.ok) {
+      throw new Error(`AI upstream error ${res.status}: ${raw.slice(0, 400)}`);
+    }
+    return extractResponsesOutput(raw);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export type AiStreamOpts = {
+  model?: string;
+  maxTokens?: number;
+  temperature?: number;
+  userId?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+// Yield parsed JSON `data:` frames from an SSE response body.
+async function* readSseJson(res: Response): AsyncGenerator<any> {
+  const reader = res.body?.getReader();
+  if (!reader) return;
+  const decoder = new TextDecoder();
+  let buf = "";
+  const parseLine = (line: string): any | null => {
+    const trimmed = line.replace(/\r$/, "").trim();
+    if (!trimmed.startsWith("data:")) return null;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") return null;
+    try {
+      return JSON.parse(payload);
+    } catch {
+      return null;
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl = buf.indexOf("\n");
+    while (nl >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const evt = parseLine(line);
+      if (evt) yield evt;
+      nl = buf.indexOf("\n");
+    }
+  }
+  const tail = parseLine(buf);
+  if (tail) yield tail;
+}
+
+async function streamResponses(
+  cfg: ResolvedAiConfig,
+  targetModel: string,
+  messages: ChatMsg[],
+  opts: AiStreamOpts,
+  signal: AbortSignal,
+  onDelta?: (delta: string, full: string) => void,
+): Promise<string> {
+  const instructions = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+  const input = messages
+    .filter((m) => m.role !== "system")
+    .map((m) => ({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: [
+        m.role === "assistant"
+          ? { type: "output_text", text: m.content }
+          : { type: "input_text", text: m.content },
+      ],
+    }));
+
+  const res = await fetch(`${cfg.base}/responses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      Authorization: `Bearer ${cfg.key}`,
+    },
+    body: JSON.stringify({
+      model: targetModel,
+      ...(instructions ? { instructions } : {}),
+      input,
+      stream: true,
+      max_output_tokens: opts.maxTokens ?? 1024,
+    }),
+    signal,
+  });
+  if (!res.ok) {
+    const raw = await res.text().catch(() => "");
+    throw new Error(`AI upstream error ${res.status}: ${raw.slice(0, 400)}`);
+  }
+  const ct = res.headers.get("content-type") || "";
+  if (!res.body || !/event-stream/i.test(ct)) {
+    const raw = await res.text();
+    const text = extractResponsesOutput(raw);
+    if (text) onDelta?.(text, text);
+    return text;
+  }
+
+  let full = "";
+  let completed = "";
+  let failure = "";
+  for await (const evt of readSseJson(res)) {
+    const type = evt?.type;
+    if (type === "response.output_text.delta" && typeof evt.delta === "string") {
+      full += evt.delta;
+      onDelta?.(evt.delta, full);
+    } else if (type === "response.output_text.done" && typeof evt.text === "string" && !full) {
+      full = evt.text;
+      onDelta?.(full, full);
+    } else if (type === "response.completed" || type === "response.done") {
+      for (const item of evt?.response?.output || []) {
+        for (const part of item?.content || []) {
+          if (typeof part?.text === "string") completed += part.text;
+        }
+      }
+    } else if (type === "response.failed" || type === "error") {
+      failure =
+        evt?.response?.error?.message || evt?.error?.message || evt?.message || "unknown error";
+    }
+  }
+  if (full.trim()) return full.trim();
+  if (completed.trim()) {
+    onDelta?.(completed.trim(), completed.trim());
+    return completed.trim();
+  }
+  if (failure) throw new Error(`AI upstream failed: ${String(failure).slice(0, 400)}`);
+  throw new Error("AI upstream returned empty content");
+}
+
+async function consumeCompletionStream(
+  res: Response,
+  onDelta?: (delta: string, full: string) => void,
+): Promise<string> {
+  const ct = res.headers.get("content-type") || "";
+  if (!res.body || !/event-stream/i.test(ct)) {
+    const raw = await res.text();
+    const text = extractAssistantContent(raw);
+    if (text) onDelta?.(text, text);
+    return text;
+  }
+  let full = "";
+  for await (const evt of readSseJson(res)) {
+    const delta = evt?.choices?.[0]?.delta?.content ?? evt?.choices?.[0]?.message?.content ?? evt?.delta?.text;
+    if (typeof delta === "string" && delta) {
+      full += delta;
+      onDelta?.(delta, full);
+    }
+  }
+  if (full.trim()) return full.trim();
+  throw new Error("AI upstream returned empty content");
+}
+
+// Streamed chat: calls onDelta for each chunk and resolves with the full reply.
+export async function aiChatStream(
+  messages: ChatMsg[],
+  opts: AiStreamOpts = {},
+  onDelta?: (delta: string, full: string) => void,
+): Promise<string> {
+  const cfg = await getAiConfig(opts.userId);
+  if (!cfg.key) {
+    throw new Error("کلید هوش مصنوعی تنظیم نشده است (نه کلید کاربر، نه کلید پیش‌فرض سرور)");
+  }
+  const targetModel = String(opts.model || cfg.model).trim() || cfg.model;
+  const timeoutMs = opts.timeoutMs ?? 180000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onAbort = () => ctrl.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) ctrl.abort();
+    else opts.signal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    if (/jarvisai\.to/i.test(cfg.base)) {
+      return await streamResponses(cfg, targetModel, messages, opts, ctrl.signal, onDelta);
+    }
+    const res = await fetch(`${cfg.base}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${cfg.key}`,
+      },
+      body: JSON.stringify({
+        ...buildChatPayload(targetModel, messages, {
+          maxTokens: opts.maxTokens,
+          temperature: opts.temperature,
+        }),
+        stream: true,
+      }),
+      signal: ctrl.signal,
+    });
+    if (res.ok) return await consumeCompletionStream(res, onDelta);
+    const raw = await res.text().catch(() => "");
+    if (res.status === 404 && /responses/i.test(raw)) {
+      return await streamResponses(cfg, targetModel, messages, opts, ctrl.signal, onDelta);
+    }
+    if (res.status === 400 && /max_completion_tokens|unsupported.*parameter|temperature/i.test(raw)) {
+      const res2 = await fetch(`${cfg.base}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Authorization: `Bearer ${cfg.key}`,
+        },
+        body: JSON.stringify({
+          ...buildChatPayload(targetModel, messages, {
+            maxTokens: opts.maxTokens,
+            temperature: opts.temperature,
+            useMaxCompletionTokens: true,
+          }),
+          stream: true,
+        }),
+        signal: ctrl.signal,
+      });
+      if (res2.ok) return await consumeCompletionStream(res2, onDelta);
+      const raw2 = await res2.text().catch(() => "");
+      throw new Error(`AI upstream error ${res2.status}: ${raw2.slice(0, 400)}`);
+    }
+    throw new Error(`AI upstream error ${res.status}: ${raw.slice(0, 400)}`);
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function aiChat(
   messages: ChatMsg[],
   opts: { model?: string; maxTokens?: number; temperature?: number; userId?: string; timeoutMs?: number } = {},
@@ -256,7 +577,13 @@ export async function aiChat(
   }
 
   const targetModel = String(opts.model || cfg.model).trim() || cfg.model;
-  const timeoutMs = opts.timeoutMs ?? 45000;
+  const timeoutMs = opts.timeoutMs ?? 180000;
+
+  // Providers that only implement the OpenAI Responses API (e.g. jarvisai.to)
+  // require streaming Responses requests instead of Chat Completions.
+  if (/jarvisai\.to/i.test(cfg.base)) {
+    return aiChatViaResponses(cfg, targetModel, messages, opts);
+  }
 
   const sendRequest = async (useMaxCompletionTokens: boolean) => {
     const ctrl = new AbortController();
@@ -296,6 +623,9 @@ export async function aiChat(
   }
 
   if (!res.ok) {
+    if (res.status === 404 && /responses/i.test(raw)) {
+      return aiChatViaResponses(cfg, targetModel, messages, opts);
+    }
     throw new Error(`AI upstream error ${res.status}: ${raw.slice(0, 400)}`);
   }
 
@@ -340,7 +670,28 @@ export async function verifyAiCredentials(params: {
     });
     const raw = await r.text();
     if (r.ok) return { ok: true, base, displayBase, model };
-    detail = `${r.status}: ${raw.slice(0, 200)}`;
+    if (r.status === 404 && /responses/i.test(raw)) {
+      try {
+        const rr = await fetch(`${base}/responses`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${key}` },
+          body: JSON.stringify({
+            model,
+            input: [{ role: "user", content: [{ type: "input_text", text: "ping" }] }],
+            stream: true,
+            max_output_tokens: 16,
+          }),
+          signal: AbortSignal.timeout(30000),
+        });
+        const rrRaw = await rr.text();
+        if (rr.ok) return { ok: true, base, displayBase, model };
+        detail = `${rr.status}: ${rrRaw.slice(0, 200)}`;
+      } catch (e) {
+        detail = String(e);
+      }
+    } else {
+      detail = `${r.status}: ${raw.slice(0, 200)}`;
+    }
   } catch (e) {
     detail = String(e);
   }

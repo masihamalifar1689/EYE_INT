@@ -5,3 +5,4 @@ dist/
 .env.local
 .env.*.local
 .playwright-cli/
+/freebuff-sites-build/

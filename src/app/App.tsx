@@ -39,6 +39,7 @@ import { SavedSearches } from "./components/SavedSearches";
 import { applySearch, type SavedSearch } from "./savedSearches";
 import { KnowledgePanel } from "./components/KnowledgePanel";
 import { Notes } from "./components/Notes";
+import { FloatingAssistant } from "./components/FloatingAssistant";
 import { TimelineView } from "./components/TimelineView";
 import type { TopicQuery } from "./timeline";
 import { relatedArticles } from "./knowledge";
@@ -1201,6 +1202,7 @@ export default function App() {
             </>
           }
         />
+        <FloatingAssistant articles={mobileItems} selectedArticle={selected} activeView={activeView} />
       </>
     );
   }
@@ -1554,6 +1556,7 @@ export default function App() {
       <TimelineView open={timelineOpen} onClose={() => setTimelineOpen(false)} articles={items} initialTopic={timelineTopic} onSelectArticle={(id) => { setTimelineOpen(false); handleSelect(id); }} />
       <KnowledgePanel open={knowledgeOpen} onClose={() => setKnowledgeOpen(false)} articles={items} onSelect={(id) => { setKnowledgeOpen(false); handleSelect(id); }} onOpenTimeline={(topic) => { setKnowledgeOpen(false); setTimelineTopic(topic); setTimelineOpen(true); }} />
       <Notes open={notesOpen} onClose={() => setNotesOpen(false)} onOpenArticle={(id) => { setNotesOpen(false); handleSelect(id); }} currentArticle={selected ? { id: selected.id, title: selected.title } : null} />
+      <FloatingAssistant articles={items} selectedArticle={selected} activeView={activeView} />
       {studioOpen && <DesktopStudio articles={items} initialView={studioInitialView} onClose={() => setStudioOpen(false)} />}
       <OpmlDialog open={opmlOpen} onClose={() => setOpmlOpen(false)} onDone={() => loadAll()} />
       <ShortcutsDialog open={helpOpen} onClose={() => setHelpOpen(false)} />

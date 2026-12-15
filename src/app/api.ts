@@ -109,6 +109,116 @@ export const api = {
     req(`/ai/translate${u ? `?u=${encodeURIComponent(u)}` : ""}`, { method: "POST", body: JSON.stringify(payload) }).then(r => r.text as string),
   aiTranslateBatch: (payload: { texts: string[]; to: "en" | "fa" }, u?: string) =>
     req(`/ai/translate-batch${u ? `?u=${encodeURIComponent(u)}` : ""}`, { method: "POST", body: JSON.stringify(payload) }).then(r => r.texts as string[]),
+  /** Floating AI assistant: chat, news-data analysis, and model translation. */
+  aiAssistant: (
+    payload: {
+      mode?: "chat" | "analysis" | "translate";
+      messages?: { role: "user" | "assistant"; content: string }[];
+      context?: {
+        view?: string;
+        articles?: { title: string; source?: string; summary?: string }[];
+        selectedArticle?: { title?: string; source?: string; content?: string; preview?: string } | null;
+      };
+      text?: string;
+      to?: "en" | "fa";
+    },
+    u?: string,
+  ) =>
+    req(`/ai/assistant${u ? `?u=${encodeURIComponent(u)}` : ""}`, { method: "POST", body: JSON.stringify(payload) }).then(
+      (r) => r as { answer?: string; text?: string },
+    ),
+  /** Streamed AI assistant (SSE). Calls onDelta for each text chunk and resolves with the full text. */
+  aiAssistantStream: async (
+    payload: {
+      mode?: "chat" | "analysis" | "translate";
+      messages?: { role: "user" | "assistant"; content: string }[];
+      context?: {
+        view?: string;
+        articles?: { title: string; source?: string; summary?: string }[];
+        selectedArticle?: { title?: string; source?: string; content?: string; preview?: string } | null;
+      };
+      text?: string;
+      to?: "en" | "fa";
+    },
+    handlers: { onDelta?: (text: string, full: string) => void; signal?: AbortSignal } = {},
+    u?: string,
+  ): Promise<{ answer?: string; text?: string }> => {
+    const res = await fetch(`${BASE}/ai/assistant/stream${u ? `?u=${encodeURIComponent(u)}` : ""}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${publicAnonKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal: handlers.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`API /ai/assistant/stream failed: ${res.status} ${text}`);
+    }
+    if (!res.body) throw new Error("Streaming response is not available");
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let full = "";
+    let finalPayload: { answer?: string; text?: string } | null = null;
+    let streamError: string | null = null;
+
+    const handleBlock = (block: string) => {
+      let event = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
+        else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      let data: any;
+      try {
+        data = JSON.parse(dataLines.join("\n"));
+      } catch {
+        return;
+      }
+      if (event === "delta" && typeof data?.text === "string") {
+        full += data.text;
+        handlers.onDelta?.(data.text, full);
+      } else if (event === "done") {
+        finalPayload = data;
+        if (typeof data?.answer === "string" && data.answer) full = data.answer;
+        if (typeof data?.text === "string" && data.text) full = data.text;
+      } else if (event === "error") {
+        streamError = String(data?.error || "AI stream error");
+      }
+    };
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep = buf.indexOf("\n\n");
+        while (sep >= 0) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          handleBlock(block);
+          sep = buf.indexOf("\n\n");
+        }
+      }
+      if (buf.trim()) handleBlock(buf);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (streamError) throw new Error(streamError);
+    if (finalPayload) return finalPayload;
+    if (!full.trim()) throw new Error("پاسخ خالی از مدل دریافت شد.");
+    return payload.mode === "translate" ? { text: full } : { answer: full };
+  },
   aiGraphDivergence: (
     payload: { clusterTitle: string; items: { source: string; category?: string; title: string; preview?: string }[] },
     u?: string,

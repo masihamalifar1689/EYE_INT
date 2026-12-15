@@ -54,7 +54,6 @@ const MANIFEST = {
   name: "FLOW — RSS هوشمند فارسی",
   short_name: "FLOW",
   description: "خواننده RSS با هوش مصنوعی، گراف رسانه، و اخبار بین‌الملل",
-  start_url: ".",
   display: "standalone",
   background_color: "#FBF9F8",
   theme_color: "#2FB08B",
@@ -69,7 +68,7 @@ const MANIFEST = {
 
 export function setupPWA() {
   try {
-    // inject manifest
+    // inject manifest as a blob (no start_url: it defaults to the current page URL)
     const blob = new Blob([JSON.stringify(MANIFEST)], { type: "application/manifest+json" });
     const url = URL.createObjectURL(blob);
     let link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');

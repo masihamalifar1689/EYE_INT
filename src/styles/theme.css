@@ -543,3 +543,120 @@
 
 @keyframes anim-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes anim-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+/* ── AI Assistant surfaces & motion ─────────────────────────── */
+@keyframes ai-caret-blink { 0%, 45% { opacity: 1; } 55%, 100% { opacity: 0.15; } }
+@keyframes ai-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+@keyframes ai-orbit { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+.ai-caret {
+  display: inline-block;
+  width: 0.48em;
+  height: 1em;
+  margin-inline-start: 0.18em;
+  vertical-align: -0.14em;
+  border-radius: 2px;
+  background: var(--brand-500);
+  animation: ai-caret-blink 1s steps(1, end) infinite;
+}
+
+.ai-shimmer-text {
+  background: linear-gradient(90deg, var(--foreground-subtle) 0%, var(--foreground) 45%, var(--foreground-subtle) 90%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ai-shimmer 2.2s linear infinite;
+}
+
+.ai-header-mesh {
+  background-color: var(--brand-700);
+  background-image:
+    radial-gradient(120% 140% at 0% 0%, rgba(132, 212, 185, 0.55) 0%, transparent 55%),
+    radial-gradient(100% 120% at 100% 100%, rgba(10, 56, 43, 0.85) 0%, transparent 60%),
+    linear-gradient(120deg, #12644C 0%, #1F9D78 55%, #167E5F 100%);
+}
+
+.ai-panel-shadow {
+  box-shadow:
+    0 1px 0 0 oklch(1 0 0 / 0.55) inset,
+    0 28px 70px -18px oklch(0.2 0.03 160 / 0.45),
+    0 8px 20px -8px oklch(0.2 0.03 160 / 0.28);
+}
+.dark .ai-panel-shadow {
+  box-shadow:
+    0 1px 0 0 oklch(1 0 0 / 0.06) inset,
+    0 30px 80px -20px oklch(0 0 0 / 0.85),
+    0 8px 22px -8px oklch(0 0 0 / 0.6);
+}
+
+.ai-thin-scroll { scrollbar-width: thin; scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent) transparent; }
+.ai-thin-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.ai-thin-scroll::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--foreground) 18%, transparent); border: none; }
+
+/* Rich-text output from the assistant (markdown rendered as React nodes) */
+.ai-prose { font-size: 13.5px; line-height: 1.9; color: var(--foreground); overflow-wrap: anywhere; }
+.ai-prose > * + * { margin-top: 0.6rem; }
+.ai-prose h3 { font-size: 14px; font-weight: 700; line-height: 1.6; margin-top: 0.85rem; font-family: var(--font-display); }
+.ai-prose h4 { font-size: 13.5px; font-weight: 700; line-height: 1.6; margin-top: 0.75rem; }
+.ai-prose ul, .ai-prose ol { padding-inline-start: 1.25rem; display: flex; flex-direction: column; gap: 0.3rem; }
+.ai-prose ul { list-style: disc; }
+.ai-prose ol { list-style: decimal; }
+.ai-prose li::marker { color: var(--brand-500); font-weight: 600; }
+.ai-prose strong { font-weight: 700; color: var(--foreground); }
+.ai-prose blockquote {
+  border-inline-start: 2.5px solid var(--brand-500);
+  padding-inline-start: 0.75rem;
+  color: var(--foreground-muted);
+  font-style: italic;
+}
+.ai-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 0.1em 0.36em;
+  border-radius: 0.4rem;
+  background: var(--background-muted);
+  border: 1px solid var(--border-subtle);
+}
+.ai-prose pre {
+  margin: 0.6rem 0;
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--radius-md);
+  background: var(--background-muted);
+  border: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  direction: ltr;
+  text-align: left;
+}
+.ai-prose pre code { background: transparent; border: none; padding: 0; font-size: 12px; line-height: 1.7; }
+.ai-prose a { color: var(--brand-600); text-decoration: underline; text-underline-offset: 3px; }
+.dark .ai-prose a { color: var(--brand-300); }
+.ai-prose hr { border: none; border-top: 1px solid var(--border-subtle); margin: 0.9rem 0; }
+
+/* Editorial reading surface (desktop article reader) */
+.article-prose p { text-wrap: pretty; }
+.article-prose .article-lead::first-letter {
+  font-family: var(--font-display);
+  font-size: 1.9em;
+  font-weight: 700;
+  line-height: 1;
+  margin-inline-end: 0.08em;
+  color: var(--brand-700);
+}
+.dark .article-prose .article-lead::first-letter { color: var(--brand-300); }
+.article-prose .article-subhead {
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 700;
+  line-height: 1.7;
+  color: var(--foreground);
+  margin-top: 1.4rem;
+}
+.article-prose ul.article-list {
+  list-style: disc;
+  padding-inline-start: 1.3rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.article-prose ul.article-list li::marker { color: var(--brand-500); }
